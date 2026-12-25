@@ -592,6 +592,35 @@ async function _sendTicketForRegistration(env, row) {
   return ticketId;
 }
 
+// ── ZIINA (alternative card rail, added 2026-12-25) ─────────────────────────
+// Hosted Ziina payment page (card, Apple Pay, Google Pay). Payxem stays the
+// primary rail. Ziina bills AED in fils; tickets are priced in USD cents, so we
+// convert at the AED peg (same 3.675 Payxem uses). Ziina's `message` has a short
+// undocumented limit (~50-70 chars), so it starts with the ticket id and stays
+// short. The ticket id in the message is how a paid intent maps back to a row.
+const ZIINA_BASE = 'https://api-v2.ziina.com/api';
+const USD_TO_AED = 3.675;
+const TICKET_ID_RE = /^MAIXPO-[A-Z]+-26[A-HJ-NP-Z]{3}\d{3}[A-HJ-NP-Z]\d$/;
+
+function _usdCentsToFils(cents) {
+  return Math.round((Number(cents) / 100) * USD_TO_AED * 100);
+}
+
+// Amount owed for a registration, recomputed server side the same way
+// /api/register does (current tier price minus the stored promo percent).
+async function _amountDueCents(env, row) {
+  let cents = await getTicketPrice(env, row.ticket_tier);
+  if (row.promo_discount_pct) cents = cents - Math.floor(cents * row.promo_discount_pct / 100);
+  return cents;
+}
+
+async function _ziinaFetch(env, path, init = {}) {
+  return fetch(`${ZIINA_BASE}${path}`, {
+    ...init,
+    headers: { Authorization: `Bearer ${env.ZIINA_API_KEY}`, 'Content-Type': 'application/json', ...(init.headers || {}) },
+  });
+}
+
 // ── MAIN HANDLER ──────────────────────────────────────────────────────────────
 
 export default {
@@ -692,6 +721,121 @@ export default {
         } catch (_) {}
         console.error('[payxem-webhook] email send failed', { delivery: deliveryId, reg: row.id, err: e?.message });
         return json({ error: 'email send failed, will retry' }, 500, origin);
+      }
+    }
+
+    // ── Ziina: create hosted payment for an existing registration ────────────
+    // Body { ticket_id }. Test mode only with x-internal-secret, because a test
+    // payment completes without money and must never issue a real ticket.
+    if (request.method === 'POST' && url.pathname === '/api/ziina-session') {
+      if (!env.ZIINA_API_KEY) return json({ error: 'This payment option is not available right now.' }, 503, origin);
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'Invalid JSON' }, 400, origin); }
+      const ticketId = String(body.ticket_id || '').trim().toUpperCase();
+      if (!TICKET_ID_RE.test(ticketId)) return json({ error: 'Invalid registration reference' }, 400, origin);
+      const test = body.test === true && env.INTERNAL_SECRET && request.headers.get('x-internal-secret') === env.INTERNAL_SECRET;
+
+      const row = await env.DB.prepare(
+        `SELECT id, ticket_tier, promo_discount_pct, ticket_emailed FROM registrations WHERE ticket_id = ? LIMIT 1`
+      ).bind(ticketId).first();
+      if (!row) return json({ error: 'Registration not found' }, 404, origin);
+      if (row.ticket_emailed === 1) return json({ error: 'This registration is already paid.' }, 409, origin);
+
+      const cents = await _amountDueCents(env, row);
+      const fils = _usdCentsToFils(cents);
+      if (!(fils >= 200)) return json({ error: 'Amount too low for card payment' }, 400, origin);
+      const tierLbl = TIER_LABELS[row.ticket_tier] || row.ticket_tier;
+      const message = `${ticketId}${test ? ' TEST' : ''} MAIXPO ${tierLbl}`.slice(0, 50);
+      const site = 'https://maixpo.com';
+
+      let res, data;
+      try {
+        res = await _ziinaFetch(env, '/payment_intent', {
+          method: 'POST',
+          body: JSON.stringify({
+            amount: fils,
+            currency_code: 'AED',
+            message,
+            success_url: `${site}/payment-success.html?ziina_pi={PAYMENT_INTENT_ID}`,
+            cancel_url: `${site}/payment-cancelled.html`,
+            failure_url: `${site}/payment-cancelled.html`,
+            test,
+            transaction_source: 'directApi',
+          }),
+        });
+        data = await res.json().catch(() => ({}));
+      } catch (e) {
+        console.error('[ziina] create network error', e?.message);
+        return json({ error: 'Card payment is unavailable right now. Please try again shortly.' }, 503, origin);
+      }
+      if (!res.ok || !data?.redirect_url || !data?.id) {
+        console.error('[ziina] create failed', res.status, JSON.stringify(data).slice(0, 800));
+        return json({ error: 'Card payment is unavailable right now. Please try again shortly.' }, 503, origin);
+      }
+      console.log('[ziina] session', { ticket: ticketId, pi: data.id, fils, test });
+      return json({ checkout_url: data.redirect_url, payment_intent_id: data.id, amount_aed: (fils / 100).toFixed(2) }, 200, origin);
+    }
+
+    // ── Ziina: verify on return and issue the ticket ──────────────────────────
+    // Body { payment_intent_id }. Trusts only Ziina's own GET. Idempotent: the
+    // row is claimed with ticket_emailed 0 -> 1 before sending, rolled back on
+    // email failure so a refresh or admin resend can retry.
+    if (request.method === 'POST' && url.pathname === '/api/ziina-verify') {
+      if (!env.ZIINA_API_KEY) return json({ error: 'Not available' }, 503, origin);
+      let body;
+      try { body = await request.json(); } catch { return json({ error: 'Invalid JSON' }, 400, origin); }
+      const pi = String(body.payment_intent_id || '');
+      if (!/^[A-Za-z0-9_-]{6,80}$/.test(pi)) return json({ error: 'Invalid payment reference' }, 400, origin);
+
+      let res, data;
+      try {
+        res = await _ziinaFetch(env, `/payment_intent/${encodeURIComponent(pi)}`, { method: 'GET' });
+        data = await res.json().catch(() => ({}));
+      } catch (e) {
+        return json({ error: 'Could not reach the payment provider. Please refresh in a moment.' }, 503, origin);
+      }
+      if (res.status === 404) return json({ error: 'Payment not found' }, 404, origin);
+      if (!res.ok) {
+        console.error('[ziina] verify failed', res.status, JSON.stringify(data).slice(0, 500));
+        return json({ error: 'Could not check the payment right now. Please refresh in a moment.' }, 503, origin);
+      }
+
+      const status = String(data.status || '').toLowerCase();
+      const message = String(data.message || '');
+      const ticketId = (message.match(/^(MAIXPO-[A-Z]+-26[A-HJ-NP-Z]{3}\d{3}[A-HJ-NP-Z]\d)/) || [])[1] || null;
+      const isTest = /^MAIXPO-\S+ TEST\b/.test(message);
+      if (status !== 'completed') return json({ paid: false, status, ticket_id: ticketId }, 200, origin);
+      if (!ticketId) return json({ error: 'Payment is not linked to a registration' }, 400, origin);
+      if (isTest) return json({ paid: true, test: true, status, ticket_id: ticketId, ticket_sent: false }, 200, origin);
+
+      const row = await env.DB.prepare(
+        `SELECT id, full_name, email, ticket_tier, city, ticket_id, ticket_emailed, promo_discount_pct
+         FROM registrations WHERE ticket_id = ? LIMIT 1`
+      ).bind(ticketId).first();
+      if (!row) return json({ error: 'Registration not found' }, 404, origin);
+      if (row.ticket_emailed === 1) return json({ paid: true, status, ticket_id: ticketId, ticket_sent: true, already: true }, 200, origin);
+
+      // Underpayment guard: Ziina amount must cover the current amount due.
+      const dueFils = _usdCentsToFils(await _amountDueCents(env, row));
+      if (Number(data.amount) + 1 < dueFils) {
+        console.error('[ziina] amount short', { ticket: ticketId, pi, got: data.amount, due: dueFils });
+        return json({ paid: true, status, ticket_id: ticketId, ticket_sent: false, error: 'Amount mismatch. Our team will contact you.' }, 200, origin);
+      }
+
+      const claim = await env.DB.prepare(
+        `UPDATE registrations SET ticket_emailed = 1 WHERE id = ? AND ticket_emailed = 0`
+      ).bind(row.id).run();
+      if (!claim.meta || claim.meta.changes !== 1) {
+        return json({ paid: true, status, ticket_id: ticketId, ticket_sent: true, already: true }, 200, origin);
+      }
+      try {
+        await _sendTicketForRegistration(env, row);
+        console.log('[ziina] ticket sent', { ticket: ticketId, pi, reg: row.id });
+        return json({ paid: true, status, ticket_id: ticketId, ticket_sent: true }, 200, origin);
+      } catch (e) {
+        try { await env.DB.prepare(`UPDATE registrations SET ticket_emailed=0 WHERE id=?`).bind(row.id).run(); } catch (_) {}
+        console.error('[ziina] email send failed', { ticket: ticketId, reg: row.id, err: e?.message });
+        return json({ paid: true, status, ticket_id: ticketId, ticket_sent: false, error: 'Payment received, ticket email delayed. We will send it shortly.' }, 200, origin);
       }
     }
 
